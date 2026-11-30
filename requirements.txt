@@ -1,0 +1,11 @@
+aiohttp>=3.9
+mss>=9.0
+pillow>=10.0
+pynput>=1.7
+pywin32>=306
+numpy>=1.24
+opencv-python>=4.9
+simplejpeg>=1.7
+dxcam>=0.0.5
+windows-capture>=2.0
+qrcode>=7.4

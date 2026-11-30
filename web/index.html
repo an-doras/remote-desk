@@ -1,0 +1,357 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>Remote Desk</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #111; color: #ddd; font: 14px system-ui, sans-serif; }
+  #login { height: 100%; display: flex; align-items: center; justify-content: center; }
+  .card { background: #1d1d1f; padding: 28px; border-radius: 12px; width: 320px; box-shadow: 0 8px 30px #0008; }
+  .card h2 { margin: 0 0 16px; font-weight: 600; }
+  input, select, button { font: inherit; border-radius: 6px; border: 1px solid #333; background: #222; color: #eee; padding: 7px 10px; }
+  button { cursor: pointer; background: #2d5bd8; border-color: #2d5bd8; }
+  button.sec { background: #2a2a2a; border-color: #3a3a3a; }
+  button:hover { filter: brightness(1.15); }
+  .card input { width: 100%; margin-bottom: 12px; }
+  .card button { width: 100%; }
+  .err { color: #ff6b6b; min-height: 20px; margin-top: 10px; }
+  #viewer { display: none; height: 100%; flex-direction: column; }
+  #bar { display: flex; gap: 6px; align-items: center; padding: 6px; background: #1a1a1a; border-bottom: 1px solid #2a2a2a; flex-wrap: wrap; }
+  #bar .grow { flex: 1; }
+  #info { color: #888; font-size: 12px; }
+  #text { width: 220px; }
+  #stage { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; overflow: hidden; position: relative; }
+  #screen { background: #000; outline: none; touch-action: none; display: block; }
+  body.fs #bar { display: none; }
+  body.fs #stage { background: #000; }
+  #fsExit { position: fixed; top: 6px; right: 6px; z-index: 20; display: none; padding: 4px 9px; font-size: 14px;
+            background: #0007; border: 1px solid #fff3; color: #fff; border-radius: 8px; opacity: .45; }
+  body.fs #fsExit { display: block; }
+  #overlay { position: absolute; inset: 0; display: none; align-items: center; justify-content: center; flex-direction: column; gap: 12px; background: #000a; font-size: 16px; }
+  #status { position: absolute; top: 10px; left: 50%; transform: translateX(-50%); background: #a33; padding: 6px 12px; border-radius: 6px; display: none; }
+  .hide { display: none !important; }
+  @media (max-height: 500px) {
+    #bar { padding: 3px; gap: 4px; }
+    #bar button, #bar input, #bar select { padding: 3px 7px; font-size: 12px; }
+    #info { font-size: 10px; }
+    #text { width: 140px; }
+  }
+</style>
+</head>
+<body>
+
+<div id="login">
+  <form class="card" id="loginForm">
+    <h2>🖥️ Remote Desk</h2>
+    <input type="password" id="pw" placeholder="Password" autocomplete="current-password" autofocus>
+    <label style="display:block;margin:-4px 0 12px;font-size:13px;color:#aaa"><input type="checkbox" id="showPw" style="width:auto;margin:0 6px 0 0"> Show password</label>
+    <button type="submit">Connect</button>
+    <div class="err" id="loginErr"></div>
+  </form>
+</div>
+
+<div id="viewer">
+  <div id="bar">
+    <select id="srcSel" class="hide" title="Choose monitor / window"></select>
+    <button class="sec hide" id="srcRefresh" title="Reload list">⟳</button>
+    <span id="kbTools" class="hide">
+      <button class="sec" data-combo="MetaLeft">Win</button>
+      <button class="sec" data-combo="AltLeft,Tab">Alt+Tab</button>
+      <button class="sec" data-combo="ControlLeft,ShiftLeft,Escape">Task Mgr</button>
+    </span>
+    <span id="textTools" class="hide">
+      <input id="text" placeholder="Type text (accents OK), then Enter">
+    </span>
+    <span class="grow"></span>
+    <span id="info"></span>
+    <button class="sec" id="fsBtn">⛶ Fullscreen</button>
+    <button class="sec" id="logoutBtn">Exit</button>
+  </div>
+  <div id="stage">
+    <canvas id="screen" tabindex="0"></canvas>
+    <div id="status"></div>
+    <button id="fsExit" title="Exit fullscreen">✕</button>
+    <div id="overlay"><div id="overlayMsg">Disconnected</div><button id="reconnectBtn">Reconnect</button></div>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const canvas = $('screen'), ctx = canvas.getContext('2d');
+let token = sessionStorage.getItem('rd_token');
+let ws = null, perms = {}, held = new Set(), frames = 0, bytes = 0;
+
+// ---------------- login ----------------
+$('showPw').onchange = e => { $('pw').type = e.target.checked ? 'text' : 'password'; };
+$('loginForm').onsubmit = async e => {
+  e.preventDefault();
+  $('loginErr').textContent = 'Checking...';
+  try {
+    const r = await fetch('/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                          body: JSON.stringify({ password: $('pw').value }) });
+    const j = await r.json();
+    if (!j.ok) { $('loginErr').textContent = j.error || 'Error'; return; }
+    token = j.token; sessionStorage.setItem('rd_token', token);
+    $('pw').value = ''; $('loginErr').textContent = '';
+    showViewer();
+  } catch (err) { $('loginErr').textContent = 'Could not reach the server'; }
+};
+
+function showLogin(msg) {
+  token = null; sessionStorage.removeItem('rd_token');
+  $('viewer').style.display = 'none'; $('login').style.display = 'flex';
+  $('loginErr').textContent = msg || '';
+}
+function showViewer() {
+  $('login').style.display = 'none'; $('viewer').style.display = 'flex'; setTimeout(fit, 0);
+  connect();
+}
+$('logoutBtn').onclick = () => { if (ws) ws.close(); showLogin(); };
+
+// ---------------- websocket ----------------
+function send(o) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); }
+
+function connect() {
+  $('overlay').style.display = 'none';
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  ws = new WebSocket(`${proto}://${location.host}/ws?token=${encodeURIComponent(token)}`);
+  ws.binaryType = 'arraybuffer';
+  ws.onmessage = e => {
+    if (typeof e.data === 'string') return onJson(JSON.parse(e.data));
+    bytes += e.data.byteLength; onFrame(e.data);
+  };
+  ws.onopen = () => { canvas.focus(); queue = []; };
+  ws.onclose = async () => {
+    releaseAll();
+    if (!token) return;
+    try {
+      const j = await (await fetch('/api/check?token=' + encodeURIComponent(token))).json();
+      if (!j.ok) return showLogin('Session expired, log in again.');
+    } catch {}
+    $('overlayMsg').textContent = 'Disconnected (or someone else is controlling)';
+    $('overlay').style.display = 'flex';
+  };
+}
+$('reconnectBtn').onclick = connect;
+
+function onJson(m) {
+  if (m.t === 'hello') {
+    perms = m.perms;
+    $('kbTools').classList.toggle('hide', !perms.keyboard);
+    $('textTools').classList.toggle('hide', !perms.text);
+    $('srcSel').classList.toggle('hide', !perms.switch);
+    $('srcRefresh').classList.toggle('hide', !perms.switch);
+    canvas.style.cursor = perms.mouse ? 'crosshair' : 'default';
+    const sel = $('srcSel'); sel.innerHTML = '';
+    (m.sources || []).forEach((s, i) => {
+      const o = document.createElement('option');
+      o.value = i; o.textContent = (s.type === 'monitor' ? '🖥 ' : '🗔 ') + s.label;
+      o._src = s; sel.appendChild(o);
+      if (m.source && s.type === m.source.type &&
+          (s.type === 'monitor' ? s.index === m.source.index : s.hwnd === m.source.hwnd)) sel.value = i;
+    });
+  } else if (m.t === 'pong') {
+    rtt = Math.round(performance.now() - m.ts);
+    const el = $('info'); el.style.color = rtt < 150 ? '#6c6' : rtt < 400 ? '#db5' : '#e66';
+  } else if (m.t === 'stats') {
+    srvStats = (m.dxerr ? `[GPU capture error: ${m.dxerr}] ` : '') + `capture ${m.cap}ms (${m.backend}) · encode ${m.enc}ms · send ${m.send}ms · ${m.loops} loops/s`;
+  } else if (m.t === 'status') {
+    $('status').textContent = m.msg; $('status').style.display = m.msg ? 'block' : 'none';
+  }
+}
+$('srcSel').onchange = e => { const o = e.target.selectedOptions[0]; if (o) send({ t: 'src', source: o._src }); };
+$('srcRefresh').onclick = () => send({ t: 'refresh_sources' });
+
+// tiled frame packets: must draw in order, never skip a packet midway
+let queue = [], busy = false;
+function onFrame(buf) {
+  queue.push(buf);
+  if (queue.length > 20) { queue = []; send({ t: 'key' }); }  // fell too far behind -> request a full frame
+  if (!busy) drain();
+}
+async function drain() {
+  busy = true;
+  while (queue.length) { try { await applyFrame(queue.shift()); } catch (err) { console.error(err); } }
+  busy = false;
+}
+async function applyFrame(buf) {
+  const dv = new DataView(buf);
+  if (dv.getUint8(0) !== 2) return;
+  const w = dv.getUint16(1, true), h = dv.getUint16(3, true), n = dv.getUint16(5, true);
+  let off = 7; const items = [];
+  for (let i = 0; i < n; i++) {
+    const x = dv.getUint16(off, true), y = dv.getUint16(off + 2, true), len = dv.getUint32(off + 4, true);
+    off += 8;
+    items.push({ x, y, blob: new Blob([new Uint8Array(buf, off, len)], { type: 'image/jpeg' }) });
+    off += len;
+  }
+  const td = performance.now();
+  const bmps = await Promise.all(items.map(it => createImageBitmap(it.blob)));
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; fit(); }
+  bmps.forEach((bm, i) => { ctx.drawImage(bm, items[i].x, items[i].y); bm.close(); });
+  frames++; decMs += performance.now() - td;
+}
+
+// measure ping (round-trip latency)
+let rtt = null, srvStats = '', decMs = 0;
+setInterval(() => send({ t: 'ping', ts: performance.now() }), 2000);
+
+setInterval(() => {
+  $('info').textContent = (rtt === null ? '' : `ping ${rtt} ms · `) + `${frames} fps · decode ${frames ? (decMs / frames).toFixed(0) : 0}ms · ${(bytes / 1024).toFixed(0)} KB/s` + (srvStats ? ' · ' + srvStats : '') + (perms.mouse || perms.keyboard ? '' : ' · view-only');
+  frames = 0; bytes = 0; decMs = 0;
+}, 1000);
+
+// ---------------- mouse ----------------
+function norm(e) {
+  const r = canvas.getBoundingClientRect();
+  return { x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height };
+}
+let mmPending = null, mmTimer = null;
+canvas.addEventListener('mousemove', e => {
+  if (!perms.mouse) return;
+  mmPending = norm(e);
+  if (!mmTimer) mmTimer = setTimeout(() => { mmTimer = null; if (mmPending) send({ t: 'mm', ...mmPending }); mmPending = null; }, 25);
+});
+canvas.addEventListener('mousedown', e => {
+  canvas.focus(); if (!perms.mouse) return; e.preventDefault();
+  send({ t: 'md', b: e.button, ...norm(e) });
+});
+window.addEventListener('mouseup', e => { if (perms.mouse) send({ t: 'mu', b: e.button, ...norm(e) }); });
+canvas.addEventListener('contextmenu', e => e.preventDefault());
+let wheelAcc = 0;
+canvas.addEventListener('wheel', e => {
+  if (!perms.mouse) return; e.preventDefault();
+  wheelAcc += e.deltaMode === 1 ? e.deltaY * 33 : e.deltaY;
+  while (Math.abs(wheelAcc) >= 100) { const s = Math.sign(wheelAcc); send({ t: 'wh', dx: 0, dy: -s }); wheelAcc -= s * 100; }
+}, { passive: false });
+
+// touch (phone)
+//  - quick tap, finger barely moves    -> left click (not mistaken for a swipe)
+//  - drag past TAP_PX                  -> swipe/drag (press at the start point, then move)
+//  - hold still > HOLD_MS              -> press and hold the mouse
+//  - two fingers                      -> right click
+const TAP_PX = 14, HOLD_MS = 400;
+let touch = null, lastTouchMove = 0;
+function touchStop(e) { if (perms.mouse) { e.preventDefault(); return true; } return false; }
+canvas.addEventListener('touchstart', e => {
+  if (!touchStop(e)) return;
+  if (e.touches.length === 2) {
+    if (touch) { clearTimeout(touch.timer); if (touch.down) send({ t: 'mu', b: 0, ...touch.p }); }
+    const p = norm(e.touches[0]);
+    touch = { p, ignore: true };
+    send({ t: 'mm', ...p }); send({ t: 'md', b: 2, ...p });
+    setTimeout(() => send({ t: 'mu', b: 2, ...p }), 40);
+    return;
+  }
+  if (e.touches.length > 2 || (touch && touch.ignore)) return;
+  const t = e.touches[0], p = norm(t);
+  touch = { p, start: p, sx: t.clientX, sy: t.clientY, down: false };
+  send({ t: 'mm', ...p });
+  touch.timer = setTimeout(() => {
+    if (touch && !touch.down && !touch.ignore) { touch.down = true; send({ t: 'md', b: 0, ...touch.start }); }
+  }, HOLD_MS);
+}, { passive: false });
+canvas.addEventListener('touchmove', e => {
+  if (!touchStop(e) || !touch || touch.ignore) return;
+  const t = e.touches[0];
+  if (!touch.down) {
+    if (Math.hypot(t.clientX - touch.sx, t.clientY - touch.sy) < TAP_PX) return;  // hand jitter -> ignore
+    clearTimeout(touch.timer); touch.down = true;
+    send({ t: 'md', b: 0, ...touch.start });  // start the drag from the initial touch point
+  }
+  touch.p = norm(t);
+  const now = performance.now();
+  if (now - lastTouchMove > 16) { lastTouchMove = now; send({ t: 'mm', ...touch.p }); }
+}, { passive: false });
+function touchFinish(e) {
+  if (!touchStop(e) || !touch) return;
+  if (e.touches.length) return;  // fingers still on screen
+  clearTimeout(touch.timer);
+  if (!touch.ignore) {
+    if (touch.down) {
+      send({ t: 'mm', ...touch.p }); send({ t: 'mu', b: 0, ...touch.p });
+    } else {  // quick tap = click exactly at the touch point
+      const p = touch.start;
+      send({ t: 'md', b: 0, ...p });
+      setTimeout(() => send({ t: 'mu', b: 0, ...p }), 40);
+    }
+  }
+  touch = null;
+}
+canvas.addEventListener('touchend', touchFinish, { passive: false });
+canvas.addEventListener('touchcancel', touchFinish, { passive: false });
+
+// ---------------- keyboard ----------------
+function typingInBox(e) { return e.target === $('text') || e.target === $('pw'); }
+window.addEventListener('keydown', e => {
+  if ($('viewer').style.display !== 'flex' || typingInBox(e) || !perms.keyboard) return;
+  e.preventDefault(); held.add(e.code); send({ t: 'kd', code: e.code });
+});
+window.addEventListener('keyup', e => {
+  if ($('viewer').style.display !== 'flex' || typingInBox(e) || !perms.keyboard) return;
+  e.preventDefault(); held.delete(e.code); send({ t: 'ku', code: e.code });
+});
+function releaseAll() { held.forEach(c => send({ t: 'ku', code: c })); held.clear(); send({ t: 'release' }); }
+window.addEventListener('blur', releaseAll);
+
+document.querySelectorAll('[data-combo]').forEach(b =>
+  b.onclick = () => { send({ t: 'combo', codes: b.dataset.combo.split(',') }); canvas.focus(); });
+
+$('text').addEventListener('keydown', e => {
+  if (e.key === 'Enter' && !e.isComposing) {
+    e.preventDefault();
+    if ($('text').value) send({ t: 'text', s: $('text').value });
+    $('text').value = '';
+  }
+});
+
+// fullscreen + Keyboard Lock (Chrome/Edge): captures Win, Alt+Tab, Esc too
+// ---------------- fit image to the viewport (scale up even when the image is smaller) ----------------
+function fit() {
+  const st = $('stage'), sw = st.clientWidth, sh = st.clientHeight;
+  if (!canvas.width || !sw || !sh) return;
+  const ar = canvas.width / canvas.height;
+  let w = sw, h = sw / ar;
+  if (h > sh) { h = sh; w = sh * ar; }
+  canvas.style.width = Math.floor(w) + 'px';
+  canvas.style.height = Math.floor(h) + 'px';
+}
+window.addEventListener('resize', fit);
+window.addEventListener('orientationchange', () => setTimeout(fit, 300));
+if (window.visualViewport) visualViewport.addEventListener('resize', fit);
+
+// ---------------- fullscreen ----------------
+// Always hide the toolbar + scale the image up. If the browser allows it (Chrome, Edge...) also enable
+// real fullscreen (hide the address bar), lock landscape orientation and lock the keyboard (capture Win, Alt+Tab, Esc).
+async function enterFs() {
+  document.body.classList.add('fs');
+  const el = document.documentElement;
+  try {
+    if (el.requestFullscreen) await el.requestFullscreen({ navigationUI: 'hide' });
+    else if (el.webkitRequestFullscreen) el.webkitRequestFullscreen();
+  } catch {}
+  try { await screen.orientation.lock('landscape'); } catch {}
+  try { await navigator.keyboard.lock(); } catch {}
+  setTimeout(fit, 50); setTimeout(fit, 400);
+  canvas.focus();
+}
+async function exitFs() {
+  document.body.classList.remove('fs');
+  try { if (document.fullscreenElement) await document.exitFullscreen(); } catch {}
+  try { screen.orientation.unlock(); } catch {}
+  setTimeout(fit, 50); setTimeout(fit, 400);
+}
+$('fsBtn').onclick = enterFs;
+$('fsExit').onclick = exitFs;
+document.addEventListener('fullscreenchange', () => {
+  // exit fullscreen via Back / Esc -> show the toolbar again
+  if (!document.fullscreenElement && document.body.classList.contains('fs')) exitFs();
+  setTimeout(fit, 50);
+});
+
+if (token) showViewer();
+</script>
+</body>
+</html>

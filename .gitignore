@@ -1,0 +1,14 @@
+# secrets / local state
+config.json
+
+# binaries / build output
+cloudflared.exe
+*.exe
+dist/
+build/
+*.spec
+
+# python
+.venv/
+__pycache__/
+*.pyc
